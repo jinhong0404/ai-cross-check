@@ -1,11 +1,14 @@
 import asyncio
+import base64
 import io
 import json
 import re
 from datetime import datetime
 
+import fitz
 import streamlit as st
 from openai import AsyncOpenAI
+from PIL import Image, ImageOps
 from docx import Document
 from docx.shared import Inches, Pt, RGBColor
 from docx.enum.section import WD_ORIENT
@@ -102,7 +105,14 @@ def add_colored_paragraph(container, label: str, text, color_rgb: RGBColor, font
     return p
 
 
-def generate_landscape_docx(title: str, query_text: str, panel_results: dict, peer_reviews: dict, final_synthesis: dict) -> bytes:
+def generate_landscape_docx(
+    title: str,
+    query_text: str,
+    panel_results: dict,
+    peer_reviews: dict,
+    final_synthesis: dict,
+    usage_summary: dict | None = None,
+) -> bytes:
     doc = Document()
 
     # 용지 방향 가로(Landscape) A4 설정
@@ -215,10 +225,200 @@ def generate_landscape_docx(title: str, query_text: str, panel_results: dict, pe
     add_colored_paragraph(doc, "② AI 간 이견 및 오류 교정 내역 (현행 법령 기준 정확한 해석)", final_synthesis.get("discrepancy_analysis", ""), ORANGE, font_size=9.5)
     add_colored_paragraph(doc, "③ 감사·인허가 대비 최종 실무 체크리스트", final_synthesis.get("audit_checklist", ""), DARK, font_size=9.5)
 
+    if usage_summary:
+        h2_u = doc.add_heading("4. API 사용량 및 비용 요약", level=2)
+        h2_u.runs[0].font.name = "맑은 고딕"
+        p_u = doc.add_paragraph(format_usage_summary_text(usage_summary))
+        p_u.runs[0].font.name = "맑은 고딕"
+        p_u.runs[0].font.size = Pt(9)
+        p_u.runs[0].font.color.rgb = RGBColor(0x37, 0x41, 0x51)
+
     buf = io.BytesIO()
     doc.save(buf)
     buf.seek(0)
     return buf.getvalue()
+
+
+# ==========================================
+# 2-1. 첨부 파일(PDF / 이미지) 처리 유틸리티
+# ==========================================
+def extract_pdf_text(file_bytes: bytes, filename: str = "") -> str:
+    """PyMuPDF(fitz)를 사용하여 PDF 바이트에서 페이지별 텍스트를 추출합니다. 텍스트가 없으면 빈 문자열을 반환합니다."""
+    pages = []
+    with fitz.open(stream=file_bytes, filetype="pdf") as doc:
+        for idx, page in enumerate(doc, start=1):
+            text = page.get_text("text").strip()
+            if text:
+                pages.append(f"[페이지 {idx}]\n{text}")
+    return "\n\n".join(pages)
+
+
+def render_pdf_pages_to_base64(file_bytes: bytes, dpi: int = 150, max_size: int = 1600) -> list[str]:
+    """스캔 이미지 기반 PDF의 각 페이지를 이미지로 렌더링한 뒤 JPEG base64 data URL 목록으로 변환합니다."""
+    encoded_pages = []
+    with fitz.open(stream=file_bytes, filetype="pdf") as doc:
+        for page in doc:
+            pix = page.get_pixmap(dpi=dpi)
+            img_bytes = pix.tobytes("png")
+            encoded_pages.append(encode_image_to_base64(img_bytes, max_size=max_size))
+    return encoded_pages
+
+
+def encode_image_to_base64(file_bytes: bytes, max_size: int = 1600, quality: int = 85) -> str:
+    """PIL.Image로 이미지를 최대 max_size(px) 이내로 리사이즈하고 JPEG base64 data URL로 인코딩합니다."""
+    with Image.open(io.BytesIO(file_bytes)) as img:
+        img = ImageOps.exif_transpose(img)
+        if img.mode in ("RGBA", "LA", "P"):
+            background = Image.new("RGB", img.size, (255, 255, 255))
+            converted = img.convert("RGBA")
+            background.paste(converted, mask=converted.split()[-1])
+            img = background
+        elif img.mode != "RGB":
+            img = img.convert("RGB")
+
+        if max(img.size) > max_size:
+            img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality, optimize=True)
+        b64_str = base64.b64encode(buf.getvalue()).decode("utf-8")
+        return f"data:image/jpeg;base64,{b64_str}"
+
+
+def prepare_uploaded_attachments(uploaded_files) -> tuple[str, list[str], list[str]]:
+    """업로드된 PDF와 JPG/JPEG 파일을 처리하여 (PDF 추출 텍스트, 이미지 base64 목록, 파일명 목록)을 반환합니다."""
+    pdf_blocks = []
+    image_b64_list = []
+    attachment_names = []
+
+    if not uploaded_files:
+        return "", [], []
+
+    for f in uploaded_files:
+        name = f.name
+        lower_name = name.lower()
+        raw_bytes = f.getvalue()
+        attachment_names.append(name)
+
+        if lower_name.endswith(".pdf"):
+            extracted = extract_pdf_text(raw_bytes, name)
+            if extracted.strip():
+                pdf_blocks.append(f"--- [첨부 PDF: {name}] ---\n{extracted}")
+            else:
+                rendered_pages = render_pdf_pages_to_base64(raw_bytes, dpi=150, max_size=1600)
+                image_b64_list.extend(rendered_pages)
+                pdf_blocks.append(
+                    f"--- [첨부 스캔 PDF: {name}] ---\n"
+                    f"(추출 가능한 텍스트가 없는 스캔 PDF로 확인되어 총 {len(rendered_pages)}페이지를 이미지로 렌더링하여 함께 첨부했습니다. 첨부 이미지를 직접 판독해 주세요.)"
+                )
+        elif lower_name.endswith((".jpg", ".jpeg")):
+            data_url = encode_image_to_base64(raw_bytes, max_size=1600)
+            image_b64_list.append(data_url)
+
+    return "\n\n".join(pdf_blocks), image_b64_list, attachment_names
+
+
+# ==========================================
+# 2-2. OpenRouter 토큰 및 비용(크레딧) 추적 유틸리티
+# ==========================================
+def create_usage_tracker() -> dict:
+    return {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "actual_cost": 0.0,
+        "cost_reported_calls": 0,
+        "total_calls": 0,
+    }
+
+
+def extract_usage_stats(resp) -> dict:
+    """OpenRouter 응답 객체의 usage에서 토큰 수와 실제 비용($)을 추출합니다."""
+    usage = getattr(resp, "usage", None)
+    if usage is None:
+        return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost": None}
+
+    def _get(obj, key, default=None):
+        if isinstance(obj, dict):
+            return obj.get(key, default)
+        val = getattr(obj, key, None)
+        if val is not None:
+            return val
+        extra = getattr(obj, "model_extra", None)
+        if isinstance(extra, dict) and key in extra:
+            return extra.get(key, default)
+        return default
+
+    prompt_tokens = int(_get(usage, "prompt_tokens", 0) or 0)
+    completion_tokens = int(_get(usage, "completion_tokens", 0) or 0)
+    total_tokens = int(_get(usage, "total_tokens", 0) or (prompt_tokens + completion_tokens))
+    raw_cost = _get(usage, "cost", None)
+    cost = None
+    if raw_cost is not None:
+        try:
+            cost = float(raw_cost)
+        except (TypeError, ValueError):
+            cost = None
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "cost": cost,
+    }
+
+
+def record_usage(tracker: dict | None, stats: dict) -> None:
+    if tracker is None:
+        return
+    tracker["prompt_tokens"] += stats["prompt_tokens"]
+    tracker["completion_tokens"] += stats["completion_tokens"]
+    tracker["total_tokens"] += stats["total_tokens"]
+    tracker["total_calls"] += 1
+    if stats["cost"] is not None:
+        tracker["actual_cost"] += stats["cost"]
+        tracker["cost_reported_calls"] += 1
+
+
+def summarize_usage(tracker: dict | None) -> dict:
+    """누적 usage에서 화면/보고서 표시용 요약 수치를 계산합니다."""
+    t = tracker or create_usage_tracker()
+    prompt_t = int(t.get("prompt_tokens", 0))
+    completion_t = int(t.get("completion_tokens", 0))
+    total_t = int(t.get("total_tokens", 0))
+    actual_cost = float(t.get("actual_cost", 0.0))
+    reported = int(t.get("cost_reported_calls", 0))
+    total_calls = int(t.get("total_calls", 0))
+
+    if reported > 0 and reported == total_calls:
+        cost_value = actual_cost
+        cost_label = "실제 차감 비용"
+    elif reported > 0:
+        cost_value = actual_cost
+        cost_label = f"실제 확인 비용 ({reported}/{total_calls}호출 반영)"
+    else:
+        # OpenRouter cost 필드 미제공 시 토큰 기반 보수적 추정치 (입력 $3/1M, 출력 $15/1M 기준)
+        cost_value = (prompt_t * 3.0 + completion_t * 15.0) / 1_000_000.0
+        cost_label = "예상 비용 (토큰 기준 추정)"
+
+    return {
+        "prompt_tokens": prompt_t,
+        "completion_tokens": completion_t,
+        "total_tokens": total_t,
+        "cost_usd": cost_value,
+        "cost_label": cost_label,
+        "actual_cost": actual_cost,
+        "cost_reported_calls": reported,
+        "total_calls": total_calls,
+    }
+
+
+def format_usage_summary_text(usage_summary: dict) -> str:
+    s = summarize_usage(usage_summary) if "cost_usd" not in usage_summary else usage_summary
+    return (
+        f"총 사용 토큰: {s['total_tokens']:,} tokens "
+        f"(입력 {s['prompt_tokens']:,} / 출력 {s['completion_tokens']:,}) | "
+        f"{s['cost_label']}: ${s['cost_usd']:.6f}"
+    )
 
 
 # ==========================================
@@ -312,30 +512,61 @@ def extract_stage3_from_markdown(raw_text: str) -> dict:
     return sections
 
 
-async def call_openrouter(client: AsyncOpenAI, model_id: str, system_prompt: str, user_prompt: str, temperature: float = 0.2) -> str:
+async def call_openrouter(
+    client: AsyncOpenAI,
+    model_id: str,
+    system_prompt: str,
+    user_prompt: str,
+    temperature: float = 0.2,
+    image_data_urls: list[str] | None = None,
+    usage_tracker: dict | None = None,
+) -> str:
     try:
+        if image_data_urls:
+            user_content = [{"type": "text", "text": user_prompt}]
+            for url in image_data_urls:
+                user_content.append({"type": "image_url", "image_url": {"url": url}})
+        else:
+            user_content = user_prompt
+
         resp = await client.chat.completions.create(
             model=model_id,
             messages=[
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
+                {"role": "user", "content": user_content},
             ],
             temperature=temperature,
+            extra_body={"usage": {"include": True}},
         )
+        record_usage(usage_tracker, extract_usage_stats(resp))
         return ensure_str(resp.choices[0].message.content)
     except Exception as e:
         return f"[호출 오류 - {model_id}]: {str(e)}"
 
 
-async def run_stage1_parallel(client: AsyncOpenAI, models: dict, query: str) -> dict:
+async def run_stage1_parallel(
+    client: AsyncOpenAI,
+    models: dict,
+    query: str,
+    image_data_urls: list[str] | None = None,
+    usage_tracker: dict | None = None,
+) -> dict:
     sys_prompt = (
         "당신은 대한민국 건설·건축법, 소방시설법, 국가계약법 및 공공조달 행정 전문 법률가입니다. "
         "질문자의 전제 조건에 조문 번호 오류나 법리적 착오가 있다면 반드시 먼저 정정하고, "
+        "첨부된 PDF 문서 내용이나 이미지(도면·현장 사진·공문 등)가 있다면 함께 정밀 검토하여 "
         "반드시 아래 JSON 형식으로만 응답하세요.\n"
         '{"conclusion": "핵심 결론 2~4문장 요약", "basis": "구체적인 법령 조항, 시행령, 고시, 유권해석 및 실무 근거 상세 설명"}'
     )
     tasks = [
-        call_openrouter(client, m_id, sys_prompt, query)
+        call_openrouter(
+            client,
+            m_id,
+            sys_prompt,
+            query,
+            image_data_urls=image_data_urls,
+            usage_tracker=usage_tracker,
+        )
         for m_id in models.values()
     ]
     raw_results = await asyncio.gather(*tasks)
@@ -355,7 +586,14 @@ async def run_stage1_parallel(client: AsyncOpenAI, models: dict, query: str) -> 
     return parsed
 
 
-async def run_stage2_peer_review(client: AsyncOpenAI, models: dict, query: str, stage1_results: dict) -> dict:
+async def run_stage2_peer_review(
+    client: AsyncOpenAI,
+    models: dict,
+    query: str,
+    stage1_results: dict,
+    image_data_urls: list[str] | None = None,
+    usage_tracker: dict | None = None,
+) -> dict:
     labels = ["모델 A", "모델 B", "모델 C", "모델 D"]
     names = list(models.keys())
     anon_summary = []
@@ -368,20 +606,36 @@ async def run_stage2_peer_review(client: AsyncOpenAI, models: dict, query: str, 
 
     sys_prompt = (
         "당신은 교차검증 위원회의 비판적 감사관입니다. "
-        "아래 4개 익명 모델의 답변을 현행 대한민국 법령과 대조하여, "
+        "아래 4개 익명 모델의 답변을 현행 대한민국 법령 및 첨부 자료와 대조하여, "
         "① 가장 정확한 모델과 그 이유, ② 다른 모델들이 범한 법조문 번호 오류·시설군 방향 오인·금액 한도 착오·환각을 5줄 이내로 날카롭게 지적하세요."
     )
     user_prompt = f"[원래 질문]\n{query}\n\n[4개 모델의 1차 답변]\n{combined_answers}"
 
     tasks = [
-        call_openrouter(client, m_id, sys_prompt, user_prompt, temperature=0.1)
+        call_openrouter(
+            client,
+            m_id,
+            sys_prompt,
+            user_prompt,
+            temperature=0.1,
+            image_data_urls=image_data_urls,
+            usage_tracker=usage_tracker,
+        )
         for m_id in models.values()
     ]
     reviews = await asyncio.gather(*tasks)
     return {name: ensure_str(rev) for name, rev in zip(names, reviews)}
 
 
-async def run_stage3_chairman(client: AsyncOpenAI, chairman_model: str, query: str, stage1: dict, stage2: dict) -> dict:
+async def run_stage3_chairman(
+    client: AsyncOpenAI,
+    chairman_model: str,
+    query: str,
+    stage1: dict,
+    stage2: dict,
+    image_data_urls: list[str] | None = None,
+    usage_tracker: dict | None = None,
+) -> dict:
     context_blocks = []
     for name in stage1.keys():
         context_blocks.append(
@@ -394,7 +648,7 @@ async def run_stage3_chairman(client: AsyncOpenAI, chairman_model: str, query: s
 
     sys_prompt = (
         "당신은 4대 AI 교차검증 위원회의 최종 의장(Chairman)입니다. "
-        "각 AI의 1차 답변과 2차 상호 반박·오류 지적 내용을 모두 종합하여, "
+        "각 AI의 1차 답변과 2차 상호 반박·오류 지적 내용, 그리고 첨부된 PDF·이미지 자료를 모두 종합하여, "
         "질문 전제에 있던 오류까지 바로잡은 가장 정확하고 감사 방어가 완벽한 최종 결론을 도출하세요. "
         "반드시 아래 JSON 형식으로만 응답하세요.\n"
         "{\n"
@@ -406,7 +660,15 @@ async def run_stage3_chairman(client: AsyncOpenAI, chairman_model: str, query: s
         "}"
     )
     user_prompt = f"[원래 질문]\n{query}\n\n[위원회 전체 토론 기록]\n{full_context}"
-    raw = await call_openrouter(client, chairman_model, sys_prompt, user_prompt, temperature=0.1)
+    raw = await call_openrouter(
+        client,
+        chairman_model,
+        sys_prompt,
+        user_prompt,
+        temperature=0.1,
+        image_data_urls=image_data_urls,
+        usage_tracker=usage_tracker,
+    )
     data = parse_json_safely(raw)
     fallback = extract_stage3_from_markdown(raw)
 
@@ -436,15 +698,19 @@ async def run_full_council(
     query: str,
     enable_peer_review: bool,
     progress_callback=None,
-) -> tuple[dict, dict, dict]:
-    """단일 AsyncOpenAI 클라이언트와 이벤트 루프 안에서 1·2·3단계를 순차 실행합니다."""
+    image_data_urls: list[str] | None = None,
+) -> tuple[dict, dict, dict, dict]:
+    """단일 AsyncOpenAI 클라이언트와 이벤트 루프 안에서 1·2·3단계를 순차 실행하고 토큰·비용 요약을 함께 반환합니다."""
+    usage_tracker = create_usage_tracker()
     async with AsyncOpenAI(
         base_url="https://openrouter.ai/api/v1",
         api_key=api_key.strip(),
     ) as client:
         if progress_callback:
             progress_callback("⏳ **[1단계]** 4대 AI 모델에 동시에 병렬 질의 중...")
-        stage1_res = await run_stage1_parallel(client, models, query)
+        stage1_res = await run_stage1_parallel(
+            client, models, query, image_data_urls=image_data_urls, usage_tracker=usage_tracker
+        )
         if progress_callback:
             progress_callback("✅ **[1단계 완료]** 4개 모델 초기 답변 수집 완료")
 
@@ -452,17 +718,32 @@ async def run_full_council(
         if enable_peer_review:
             if progress_callback:
                 progress_callback("⏳ **[2단계]** AI 간 익명 상호 반박 및 법령 오류 색출 중...")
-            stage2_res = await run_stage2_peer_review(client, models, query, stage1_res)
+            stage2_res = await run_stage2_peer_review(
+                client,
+                models,
+                query,
+                stage1_res,
+                image_data_urls=image_data_urls,
+                usage_tracker=usage_tracker,
+            )
             if progress_callback:
                 progress_callback("✅ **[2단계 완료]** 상호 오류 검증 완료")
 
         if progress_callback:
             progress_callback("⏳ **[3단계]** 의장 AI가 공통 결론·이견·최종 실무 가이드를 종합 중...")
-        stage3_res = await run_stage3_chairman(client, chairman_model, query, stage1_res, stage2_res)
+        stage3_res = await run_stage3_chairman(
+            client,
+            chairman_model,
+            query,
+            stage1_res,
+            stage2_res,
+            image_data_urls=image_data_urls,
+            usage_tracker=usage_tracker,
+        )
         if progress_callback:
             progress_callback("✅ **[3단계 완료]** 최종 교차 검증 보고서 생성 완료!")
 
-    return stage1_res, stage2_res, stage3_res
+    return stage1_res, stage2_res, stage3_res, summarize_usage(usage_tracker)
 
 
 # ==========================================
@@ -539,7 +820,17 @@ user_query = st.text_area(
     height=200,
 )
 
-run_btn = st.button("🚀 4대 AI 교차검증 실행", type="primary", use_container_width=True)
+uploaded_files = st.file_uploader(
+    "📎 참고 자료 첨부 (PDF 문서 · JPG/JPEG 이미지, 다중 업로드 가능)",
+    type=["pdf", "jpg", "jpeg"],
+    accept_multiple_files=True,
+    help="PDF는 텍스트를 자동 추출하여 질의에 포함하고, JPG/JPEG 이미지는 최대 1600px로 리사이즈 후 모든 AI 모델에 멀티모달로 전달합니다.",
+)
+
+if uploaded_files:
+    st.caption(f"첨부된 파일 ({len(uploaded_files)}개): " + ", ".join(f.name for f in uploaded_files))
+
+run_btn = st.button("🚀 4대 AI 교차검증 실행", type="primary", width="stretch")
 
 if run_btn:
     if not api_key:
@@ -557,24 +848,47 @@ if run_btn:
     }
 
     with st.status("4대 AI 교차검증 위원회를 가동 중입니다...", expanded=True) as status:
-        stage1_res, stage2_res, stage3_res = asyncio.run(
+        pdf_context_text, image_data_urls, attachment_names = prepare_uploaded_attachments(uploaded_files)
+        if attachment_names:
+            st.write(
+                f"📎 **첨부 파일 전처리 완료**: 총 {len(attachment_names)}개 "
+                f"(PDF 텍스트 {'포함' if pdf_context_text else '없음'} / 이미지 {len(image_data_urls)}장)"
+            )
+
+        combined_query = user_query.strip()
+        if pdf_context_text:
+            combined_query = (
+                f"{combined_query}\n\n"
+                f"==============================\n"
+                f"[첨부 PDF 문서 추출 내용]\n"
+                f"==============================\n"
+                f"{pdf_context_text}"
+            )
+
+        stage1_res, stage2_res, stage3_res, usage_summary = asyncio.run(
             run_full_council(
                 api_key=api_key,
                 models=models,
                 chairman_model=chairman_model,
-                query=user_query,
+                query=combined_query,
                 enable_peer_review=enable_peer_review,
                 progress_callback=st.write,
+                image_data_urls=image_data_urls or None,
             )
         )
         status.update(label="🎉 4대 AI 교차검증이 모두 완료되었습니다!", state="complete", expanded=False)
 
+    report_query = user_query
+    if attachment_names:
+        report_query = f"{user_query.strip()}\n\n[첨부 참고 파일]: {', '.join(attachment_names)}"
+
     st.session_state["last_run"] = {
         "title": doc_title,
-        "query": user_query,
+        "query": report_query,
         "stage1": stage1_res,
         "stage2": stage2_res,
         "stage3": stage3_res,
+        "usage": usage_summary,
     }
 
 # ==========================================
@@ -585,8 +899,21 @@ if "last_run" in st.session_state:
     s1 = data["stage1"]
     s2 = data["stage2"]
     s3 = data["stage3"]
+    usage_summary = data.get("usage")
 
     st.divider()
+    if usage_summary:
+        u_col1, u_col2, u_col3 = st.columns(3)
+        with u_col1:
+            st.metric("총 사용 토큰", f"{usage_summary['total_tokens']:,}")
+        with u_col2:
+            st.metric(
+                "입력 / 출력 토큰",
+                f"{usage_summary['prompt_tokens']:,} / {usage_summary['completion_tokens']:,}",
+            )
+        with u_col3:
+            st.metric(usage_summary["cost_label"], f"${usage_summary['cost_usd']:.6f}")
+
     st.subheader("👑 의장 AI 최종 교차 검증 결론")
 
     col_c1, col_c2 = st.columns(2)
@@ -628,22 +955,34 @@ if "last_run" in st.session_state:
     st.subheader("💾 비교 보고서 파일 다운로드")
     dl_col1, dl_col2 = st.columns(2)
 
-    docx_bytes = generate_landscape_docx(data["title"], data["query"], s1, s2, s3)
+    docx_bytes = generate_landscape_docx(
+        data["title"], data["query"], s1, s2, s3, usage_summary=usage_summary
+    )
     with dl_col1:
         st.download_button(
             label="📥 가로형 Word 보고서 다운로드 (.docx)",
             data=docx_bytes,
             file_name=f"AI_교차검증_보고서_{datetime.now().strftime('%Y%m%d_%H%M')}.docx",
             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            use_container_width=True,
+            width="stretch",
         )
 
-    md_text = f"# {data['title']}\n\n## 1. 최종 추천 결론\n{s3.get('final_conclusion', '')}\n\n## 2. AI 간 이견 및 오류 교정\n{s3.get('discrepancy_analysis', '')}\n\n## 3. 실무 체크리스트\n{s3.get('audit_checklist', '')}\n"
+    usage_md_section = ""
+    if usage_summary:
+        usage_md_section = f"\n## 4. API 사용량 및 비용 요약\n- {format_usage_summary_text(usage_summary)}\n"
+
+    md_text = (
+        f"# {data['title']}\n\n"
+        f"## 1. 최종 추천 결론\n{s3.get('final_conclusion', '')}\n\n"
+        f"## 2. AI 간 이견 및 오류 교정\n{s3.get('discrepancy_analysis', '')}\n\n"
+        f"## 3. 실무 체크리스트\n{s3.get('audit_checklist', '')}\n"
+        f"{usage_md_section}"
+    )
     with dl_col2:
         st.download_button(
             label="📥 마크다운 요약본 다운로드 (.md)",
             data=md_text.encode("utf-8"),
             file_name=f"AI_교차검증_보고서_{datetime.now().strftime('%Y%m%d_%H%M')}.md",
             mime="text/markdown",
-            use_container_width=True,
+            width="stretch",
         )
